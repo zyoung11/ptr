@@ -91,3 +91,7 @@ A binding key is a key name, optionally prefixed with `shift+`.
 - Requires a compositor with `wlr-layer-shell-unstable-v1`, `wlr-virtual-pointer-unstable-v1` and `wp-viewporter`
 - The overlay opens on the output the compositor picks, not on the output under the pointer
 - A `tap` below 1 px may not move the visible cursor on scale 1 outputs
+
+## License
+
+MIT, see [LICENSE](LICENSE).
