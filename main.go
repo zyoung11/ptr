@@ -1,10 +1,7 @@
 package main
 
 import (
-	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"os"
 
 	"charm.land/lipgloss/v2"
@@ -15,6 +12,7 @@ var (
 	infoStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#8aadf4"))
 	successStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#a6da95"))
 	errorStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#ed8796"))
+	warnStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#eed49f"))
 	sectionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#c6a0f6")).Bold(true)
 	nameStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#8aadf4")).Bold(true)
 	cmdStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#8aadf4"))
@@ -30,71 +28,62 @@ func logSuccess(msg string) { fmt.Println(successStyle.Render("[+] " + msg)) }
 // logError prints an error message
 func logError(msg string) { fmt.Println(errorStyle.Render("[-] " + msg)) }
 
+// logWarn prints a warning message
+func logWarn(msg string) { fmt.Println(warnStyle.Render("[!] " + msg)) }
+
 // printHelp renders the help page
 func printHelp() {
 	fmt.Printf("\n%s — %s\n\n", nameStyle.Render("ptr"), "keyboard pointer control for wayland")
 	fmt.Println(sectionStyle.Render("USAGE:"))
-	fmt.Printf("  %s\n\n", cmdStyle.Render("ptr [-fine <px>] [-fast <px>] [-fine-speed <px/s>] [-fast-speed <px/s>]"))
-	fmt.Println(sectionStyle.Render("OPTIONS:"))
-	fmt.Printf("  %s  %s\n", flagStyle.Render("-fine <px>       "), "fine step on tap, default 4")
-	fmt.Printf("  %s  %s\n", flagStyle.Render("-fast <px>       "), "fast step on tap, default 50")
-	fmt.Printf("  %s  %s\n", flagStyle.Render("-fine-speed <px/s>"), "fine speed while held, default 320")
-	fmt.Printf("  %s  %s\n", flagStyle.Render("-fast-speed <px/s>"), "fast speed while held, default 1300")
-	fmt.Printf("  %s  %s\n", flagStyle.Render("-help            "), "show this help")
+	fmt.Printf("  %s\n\n", cmdStyle.Render("ptr"))
+	fmt.Println(sectionStyle.Render("KEYS (DEFAULT):"))
+	fmt.Printf("  %s  %s\n", flagStyle.Render("wasd        "), "move cursor, slow")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("shift+wasd  "), "move cursor, fast")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("space, h    "), "left click, hold and move to drag")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("shift+space "), "right click")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("l           "), "right click")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("i           "), "middle click")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("j, k        "), "scroll down and up")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("shift+j, k  "), "scroll fast")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("esc, q      "), "quit")
 	fmt.Println()
-	fmt.Println(sectionStyle.Render("KEYS:"))
-	fmt.Printf("  %s  %s\n", flagStyle.Render("wasd   "), "move cursor, fine")
-	fmt.Printf("  %s  %s\n", flagStyle.Render("hjkl   "), "move cursor, fast")
-	fmt.Printf("  %s  %s\n", flagStyle.Render("space  "), "left click")
-	fmt.Printf("  %s  %s\n", flagStyle.Render("esc, q "), "quit")
+	fmt.Println(sectionStyle.Render("CONFIG:"))
+	fmt.Printf("  %s  %s\n", flagStyle.Render("file "), cmdStyle.Render("~/.config/ptr/config.json"))
+	fmt.Printf("  %s  %s\n", flagStyle.Render("holds"), "bindings, speeds, acceleration")
+	fmt.Printf("  %s  %s\n", flagStyle.Render("error"), "falls back to the defaults")
 	fmt.Println()
-}
-
-// parseFlags reads the command line and returns the session config
-func parseFlags(args []string) (config, error) {
-	fs := flag.NewFlagSet("ptr", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.Usage = func() {}
-	fine := fs.Float64("fine", 4, "fine step in pixels on tap")
-	fast := fs.Float64("fast", 50, "fast step in pixels on tap")
-	fineSpeed := fs.Float64("fine-speed", 320, "fine speed in pixels per second while held")
-	fastSpeed := fs.Float64("fast-speed", 1300, "fast speed in pixels per second while held")
-	if err := fs.Parse(args); err != nil {
-		return config{}, err
-	}
-	if *fine <= 0 {
-		return config{}, errors.New("-fine must be greater than 0")
-	}
-	if *fast <= 0 {
-		return config{}, errors.New("-fast must be greater than 0")
-	}
-	if *fineSpeed <= 0 {
-		return config{}, errors.New("-fine-speed must be greater than 0")
-	}
-	if *fastSpeed <= 0 {
-		return config{}, errors.New("-fast-speed must be greater than 0")
-	}
-	return config{fineStep: *fine, fastStep: *fast, fineSpeed: *fineSpeed, fastSpeed: *fastSpeed}, nil
 }
 
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == "-help" || arg == "-h" || arg == "--help" {
+			printHelp()
+			os.Exit(0)
+		}
+		logError("未知参数 " + arg)
+		printHelp()
+		os.Exit(1)
+	}
 	lockFD, err := acquireLock()
 	if err != nil {
 		logError(err.Error())
 		os.Exit(1)
 	}
 	defer unix.Close(lockFD)
-	cfg, err := parseFlags(os.Args[1:])
-	if errors.Is(err, flag.ErrHelp) {
-		printHelp()
-		os.Exit(0)
-	}
+	cfg, path, created, err := loadConfig()
 	if err != nil {
-		logError(err.Error())
-		printHelp()
-		os.Exit(1)
+		logWarn(err.Error() + " (" + path + ")，使用默认配置")
+		cfg = defaultConfig()
 	}
-	if err := run(cfg); err != nil {
+	rt, err := cfg.resolve()
+	if err != nil {
+		logWarn("配置无效: " + err.Error() + " (" + path + ")，使用默认配置")
+		rt, _ = defaultConfig().resolve()
+	}
+	if created {
+		logSuccess("已创建默认配置 " + path)
+	}
+	if err := run(rt); err != nil {
 		logError(err.Error())
 		os.Exit(1)
 	}

@@ -18,17 +18,15 @@ import (
 // tickInterval is the interval of the held-key movement loop
 const tickInterval = 15 * time.Millisecond
 
-// config holds the runtime parameters of one session
-type config struct {
-	fineStep  float64
-	fastStep  float64
-	fineSpeed float64
-	fastSpeed float64
+// heldKey records one pressed movement key and its locked binding
+type heldKey struct {
+	since time.Time
+	act   binding
 }
 
 // session owns the wayland objects used by one pointer-control session
 type session struct {
-	cfg   config
+	rt    runtime
 	start time.Time
 	mu    sync.Mutex
 
@@ -52,7 +50,10 @@ type session struct {
 
 	width      uint32
 	height     uint32
-	pressed    map[uint32]time.Time
+	pressed    map[uint32]heldKey
+	buttonKeys map[uint32]uint32
+	shiftL     bool
+	shiftR     bool
 	configured bool
 	attached   bool
 	done       bool
@@ -60,8 +61,8 @@ type session struct {
 }
 
 // run executes one pointer-control session
-func run(cfg config) error {
-	s, err := newSession(cfg)
+func run(rt runtime) error {
+	s, err := newSession(rt)
 	if err != nil {
 		return err
 	}
@@ -80,17 +81,18 @@ func run(cfg config) error {
 }
 
 // newSession connects to the compositor and binds the required globals
-func newSession(cfg config) (*session, error) {
+func newSession(rt runtime) (*session, error) {
 	display, err := client.Connect("")
 	if err != nil {
 		return nil, fmt.Errorf("连接 wayland 失败: %w", err)
 	}
 	s := &session{
-		cfg:     cfg,
-		start:   time.Now(),
-		display: display,
-		ctx:     display.Context(),
-		pressed: map[uint32]time.Time{},
+		rt:         rt,
+		start:      time.Now(),
+		display:    display,
+		ctx:        display.Context(),
+		pressed:    map[uint32]heldKey{},
+		buttonKeys: map[uint32]uint32{},
 	}
 	display.SetErrorHandler(s.handleDisplayError)
 	registry, err := display.GetRegistry()
@@ -390,10 +392,22 @@ func (s *session) createPointer() error {
 	return nil
 }
 
+// lookup returns the binding for a key and shift state if there is one
+func (s *session) lookup(key uint32, shift bool) (binding, bool) {
+	if shift {
+		b, ok := s.rt.shiftBindings[key]
+		return b, ok
+	}
+	b, ok := s.rt.bindings[key]
+	return b, ok
+}
+
 // accelLoop moves the cursor for every held key at an accelerating speed
 func (s *session) accelLoop() {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
+	halflife := time.Duration(s.rt.accel.HalflifeMs) * time.Millisecond
+	maxMult := s.rt.accel.Max
 	last := time.Now()
 	for range ticker.C {
 		s.mu.Lock()
@@ -406,9 +420,14 @@ func (s *session) accelLoop() {
 		last = now
 		dx := 0.0
 		dy := 0.0
-		for key, since := range s.pressed {
-			a := resolveKey(key, s.cfg)
-			start := since.Add(tickInterval)
+		scrollY := 0.0
+		for _, hk := range s.pressed {
+			a := hk.act
+			held := now.Sub(hk.since)
+			if held < a.speed.window {
+				continue
+			}
+			start := hk.since.Add(a.speed.window)
 			if start.Before(prev) {
 				start = prev
 			}
@@ -416,12 +435,19 @@ func (s *session) accelLoop() {
 			if dt <= 0 {
 				continue
 			}
-			v := accelSpeed(a.speed, now.Sub(since))
+			v := accelSpeed(a.speed.rate, held, halflife, maxMult)
+			if a.kind == actionScroll {
+				scrollY += a.dirY * v * dt
+				continue
+			}
 			dx += a.dirX * v * dt
 			dy += a.dirY * v * dt
 		}
 		if dx != 0 || dy != 0 {
 			s.move(dx, dy)
+		}
+		if scrollY != 0 {
+			s.scroll(scrollY)
 		}
 		s.mu.Unlock()
 	}
@@ -429,6 +455,11 @@ func (s *session) accelLoop() {
 
 // loop dispatches wayland events until the session ends
 func (s *session) loop() error {
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.releaseAllButtons()
+	}()
 	for {
 		if s.isDone() {
 			return s.fatalErr()
@@ -460,21 +491,50 @@ func (s *session) fatalErr() error {
 func (s *session) handleKey(e client.KeyboardKeyEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e.State != uint32(client.KeyboardKeyStatePressed) {
+	down := e.State == uint32(client.KeyboardKeyStatePressed)
+	switch e.Key {
+	case keyLeftShift:
+		s.shiftL = down
+		return
+	case keyRightShift:
+		s.shiftR = down
+		return
+	}
+	shift := s.shiftL || s.shiftR
+	if !down {
 		delete(s.pressed, e.Key)
+		if button, held := s.buttonKeys[e.Key]; held {
+			delete(s.buttonKeys, e.Key)
+			s.releaseButton(button)
+		}
 		return
 	}
 	if _, held := s.pressed[e.Key]; held {
 		return
 	}
-	a := resolveKey(e.Key, s.cfg)
+	if _, held := s.buttonKeys[e.Key]; held {
+		return
+	}
+	a, ok := s.lookup(e.Key, shift)
+	if !ok {
+		return
+	}
 	switch a.kind {
 	case actionMove:
-		s.pressed[e.Key] = time.Now()
-		s.move(a.dirX*a.step, a.dirY*a.step)
-	case actionClick:
-		s.click()
+		s.pressed[e.Key] = heldKey{since: time.Now(), act: a}
+		if a.speed.tap != 0 {
+			s.move(a.dirX*a.speed.tap, a.dirY*a.speed.tap)
+		}
+	case actionScroll:
+		s.pressed[e.Key] = heldKey{since: time.Now(), act: a}
+		if a.speed.tap != 0 {
+			s.scroll(a.dirY * a.speed.tap)
+		}
+	case actionButton:
+		s.buttonKeys[e.Key] = a.button
+		s.pressButton(a.button)
 	case actionQuit:
+		s.releaseAllButtons()
 		s.done = true
 	}
 }
@@ -490,15 +550,31 @@ func (s *session) move(dx float64, dy float64) {
 	s.inject(s.pointer.Frame(), "frame")
 }
 
-// click presses and releases the left button at the current cursor position
-func (s *session) click() {
-	pressed := uint32(client.PointerButtonStatePressed)
-	released := uint32(client.PointerButtonStateReleased)
-	t := s.nowMs()
-	s.inject(s.pointer.Button(t, btnLeft, pressed), "button press")
+// scroll sends one vertical scroll step to the virtual pointer
+func (s *session) scroll(value float64) {
+	axis := uint32(client.PointerAxisVerticalScroll)
+	s.inject(s.pointer.Axis(s.nowMs(), axis, value), "axis")
 	s.inject(s.pointer.Frame(), "frame")
-	s.inject(s.pointer.Button(t, btnLeft, released), "button release")
+}
+
+// pressButton presses a mouse button at the current cursor position
+func (s *session) pressButton(button uint32) {
+	s.inject(s.pointer.Button(s.nowMs(), button, uint32(client.PointerButtonStatePressed)), "button press")
 	s.inject(s.pointer.Frame(), "frame")
+}
+
+// releaseButton releases a mouse button
+func (s *session) releaseButton(button uint32) {
+	s.inject(s.pointer.Button(s.nowMs(), button, uint32(client.PointerButtonStateReleased)), "button release")
+	s.inject(s.pointer.Frame(), "frame")
+}
+
+// releaseAllButtons releases every held mouse button
+func (s *session) releaseAllButtons() {
+	for key, button := range s.buttonKeys {
+		delete(s.buttonKeys, key)
+		s.releaseButton(button)
+	}
 }
 
 // inject records the first failed virtual pointer request

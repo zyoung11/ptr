@@ -7,27 +7,89 @@ import (
 
 // evdev key codes from linux/input-event-codes.h
 const (
-	keyEsc   = 1
-	keyQ     = 16
-	keyW     = 17
-	keyA     = 30
-	keyS     = 31
-	keyD     = 32
-	keyH     = 35
-	keyJ     = 36
-	keyK     = 37
-	keyL     = 38
-	keySpace = 57
+	keyEsc        = 1
+	keyBackspace  = 14
+	keyTab        = 15
+	keyQ          = 16
+	keyW          = 17
+	keyE          = 18
+	keyR          = 19
+	keyT          = 20
+	keyY          = 21
+	keyU          = 22
+	keyI          = 23
+	keyO          = 24
+	keyP          = 25
+	keyEnter      = 28
+	keyA          = 30
+	keyS          = 31
+	keyD          = 32
+	keyF          = 33
+	keyG          = 34
+	keyH          = 35
+	keyJ          = 36
+	keyK          = 37
+	keyL          = 38
+	keyZ          = 44
+	keyX          = 45
+	keyC          = 46
+	keyV          = 47
+	keyB          = 48
+	keyN          = 49
+	keyM          = 50
+	keyLeftShift  = 42
+	keyRightShift = 54
+	keySpace      = 57
 )
 
-// btnLeft is the evdev button code of the left mouse button
-const btnLeft = 0x110
+// keyCodes maps key names to evdev key codes
+var keyCodes = map[string]uint32{
+	"esc":       keyEsc,
+	"backspace": keyBackspace,
+	"tab":       keyTab,
+	"q":         keyQ,
+	"w":         keyW,
+	"e":         keyE,
+	"r":         keyR,
+	"t":         keyT,
+	"y":         keyY,
+	"u":         keyU,
+	"i":         keyI,
+	"o":         keyO,
+	"p":         keyP,
+	"enter":     keyEnter,
+	"a":         keyA,
+	"s":         keyS,
+	"d":         keyD,
+	"f":         keyF,
+	"g":         keyG,
+	"h":         keyH,
+	"j":         keyJ,
+	"k":         keyK,
+	"l":         keyL,
+	"z":         keyZ,
+	"x":         keyX,
+	"c":         keyC,
+	"v":         keyV,
+	"b":         keyB,
+	"n":         keyN,
+	"m":         keyM,
+	"space":     keySpace,
+}
 
-// accelHalflife is the hold duration after which the move speed doubles
-const accelHalflife = 1 * time.Second
+// buttonCodes maps button names to evdev button codes
+var buttonCodes = map[string]uint32{
+	"left":   btnLeft,
+	"right":  btnRight,
+	"middle": btnMiddle,
+}
 
-// accelMax caps the move speed at a multiple of the base speed
-const accelMax = 4.0
+// evdev button codes of the mouse buttons
+const (
+	btnLeft   = 0x110
+	btnRight  = 0x111
+	btnMiddle = 0x112
+)
 
 // actionKind names the effect of a key press
 type actionKind int
@@ -35,51 +97,32 @@ type actionKind int
 const (
 	actionNone actionKind = iota
 	actionMove
-	actionClick
+	actionButton
+	actionScroll
 	actionQuit
 )
 
-// action describes what a key press does to the pointer
-type action struct {
-	kind  actionKind
-	dirX  float64
-	dirY  float64
-	step  float64
-	speed float64
+// speedGroup is one movement profile for continuous input
+type speedGroup struct {
+	tap    float64
+	rate   float64
+	window time.Duration
 }
 
-// resolveKey maps an evdev key code to an action given the movement config
-func resolveKey(key uint32, cfg config) action {
-	switch key {
-	case keyW:
-		return action{kind: actionMove, dirX: 0, dirY: -1, step: cfg.fineStep, speed: cfg.fineSpeed}
-	case keyS:
-		return action{kind: actionMove, dirX: 0, dirY: 1, step: cfg.fineStep, speed: cfg.fineSpeed}
-	case keyA:
-		return action{kind: actionMove, dirX: -1, dirY: 0, step: cfg.fineStep, speed: cfg.fineSpeed}
-	case keyD:
-		return action{kind: actionMove, dirX: 1, dirY: 0, step: cfg.fineStep, speed: cfg.fineSpeed}
-	case keyK:
-		return action{kind: actionMove, dirX: 0, dirY: -1, step: cfg.fastStep, speed: cfg.fastSpeed}
-	case keyJ:
-		return action{kind: actionMove, dirX: 0, dirY: 1, step: cfg.fastStep, speed: cfg.fastSpeed}
-	case keyH:
-		return action{kind: actionMove, dirX: -1, dirY: 0, step: cfg.fastStep, speed: cfg.fastSpeed}
-	case keyL:
-		return action{kind: actionMove, dirX: 1, dirY: 0, step: cfg.fastStep, speed: cfg.fastSpeed}
-	case keySpace:
-		return action{kind: actionClick}
-	case keyEsc, keyQ:
-		return action{kind: actionQuit}
-	}
-	return action{kind: actionNone}
+// binding is a resolved runtime key binding
+type binding struct {
+	kind   actionKind
+	dirX   float64
+	dirY   float64
+	button uint32
+	speed  speedGroup
 }
 
 // accelSpeed scales the base speed exponentially with hold duration
-func accelSpeed(base float64, held time.Duration) float64 {
-	v := base * math.Exp2(held.Seconds()/accelHalflife.Seconds())
-	if v > base*accelMax {
-		return base * accelMax
+func accelSpeed(base float64, held time.Duration, halflife time.Duration, maxMult float64) float64 {
+	v := base * math.Exp2(held.Seconds()/halflife.Seconds())
+	if v > base*maxMult {
+		return base * maxMult
 	}
 	return v
 }
