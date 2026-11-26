@@ -1,0 +1,530 @@
+package main
+
+import (
+	"fmt"
+	"image"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rajveermalviya/go-wayland/wayland/client"
+	"github.com/rajveermalviya/go-wayland/wayland/stable/viewporter"
+	"golang.org/x/sys/unix"
+
+	"ptr/internal/wlr/layer_shell"
+	"ptr/internal/wlr/virtual_pointer"
+)
+
+// tickInterval is the interval of the held-key movement loop
+const tickInterval = 15 * time.Millisecond
+
+// config holds the runtime parameters of one session
+type config struct {
+	fineStep  float64
+	fastStep  float64
+	fineSpeed float64
+	fastSpeed float64
+}
+
+// session owns the wayland objects used by one pointer-control session
+type session struct {
+	cfg   config
+	start time.Time
+	mu    sync.Mutex
+
+	display        *client.Display
+	ctx            *client.Context
+	registry       *client.Registry
+	compositor     *client.Compositor
+	shm            *client.Shm
+	seat           *client.Seat
+	viewporter     *viewporter.Viewporter
+	layerShell     *layer_shell.LayerShell
+	pointerManager *virtual_pointer.VirtualPointerManager
+
+	surface      *client.Surface
+	layerSurface *layer_shell.LayerSurface
+	viewport     *viewporter.Viewport
+	hudBuffer    *client.Buffer
+	hudMem       []byte
+	pointer      *virtual_pointer.VirtualPointer
+	keyboard     *client.Keyboard
+
+	width      uint32
+	height     uint32
+	pressed    map[uint32]time.Time
+	configured bool
+	attached   bool
+	done       bool
+	fatal      error
+}
+
+// run executes one pointer-control session
+func run(cfg config) error {
+	s, err := newSession(cfg)
+	if err != nil {
+		return err
+	}
+	if err := s.createOverlay(); err != nil {
+		return err
+	}
+	if err := s.attachHUD(); err != nil {
+		return err
+	}
+	if err := s.createPointer(); err != nil {
+		return err
+	}
+	go s.accelLoop()
+	logInfo("已接管键盘")
+	return s.loop()
+}
+
+// newSession connects to the compositor and binds the required globals
+func newSession(cfg config) (*session, error) {
+	display, err := client.Connect("")
+	if err != nil {
+		return nil, fmt.Errorf("连接 wayland 失败: %w", err)
+	}
+	s := &session{
+		cfg:     cfg,
+		start:   time.Now(),
+		display: display,
+		ctx:     display.Context(),
+		pressed: map[uint32]time.Time{},
+	}
+	display.SetErrorHandler(s.handleDisplayError)
+	registry, err := display.GetRegistry()
+	if err != nil {
+		return nil, fmt.Errorf("获取 registry 失败: %w", err)
+	}
+	s.registry = registry
+	registry.SetGlobalHandler(s.handleRegistryGlobal)
+	s.roundTrip()
+	s.roundTrip()
+	if s.fatal != nil {
+		return nil, s.fatal
+	}
+	if err := s.checkGlobals(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// roundTrip blocks until the compositor processed all pending requests
+func (s *session) roundTrip() {
+	callback, err := s.display.Sync()
+	if err != nil {
+		s.setFatal(fmt.Errorf("同步 display 失败: %w", err))
+		return
+	}
+	defer callback.Destroy()
+	done := false
+	callback.SetDoneHandler(func(client.CallbackDoneEvent) { done = true })
+	for !done {
+		if err := s.ctx.Dispatch(); err != nil {
+			s.setFatal(fmt.Errorf("接收事件失败: %w", err))
+			return
+		}
+	}
+}
+
+// handleRegistryGlobal binds each global the session needs
+func (s *session) handleRegistryGlobal(e client.RegistryGlobalEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch e.Interface {
+	case "wl_compositor":
+		obj := client.NewCompositor(s.ctx)
+		if err := s.registry.Bind(e.Name, e.Interface, e.Version, obj); err != nil {
+			s.setFatal(fmt.Errorf("绑定 wl_compositor 失败: %w", err))
+			return
+		}
+		s.compositor = obj
+	case "wl_shm":
+		obj := client.NewShm(s.ctx)
+		if err := s.registry.Bind(e.Name, e.Interface, e.Version, obj); err != nil {
+			s.setFatal(fmt.Errorf("绑定 wl_shm 失败: %w", err))
+			return
+		}
+		s.shm = obj
+	case "wl_seat":
+		if s.seat != nil {
+			return
+		}
+		obj := client.NewSeat(s.ctx)
+		if err := s.registry.Bind(e.Name, e.Interface, e.Version, obj); err != nil {
+			s.setFatal(fmt.Errorf("绑定 wl_seat 失败: %w", err))
+			return
+		}
+		s.seat = obj
+		obj.SetCapabilitiesHandler(s.handleSeatCapabilities)
+	case "wp_viewporter":
+		obj := viewporter.NewViewporter(s.ctx)
+		if err := s.registry.Bind(e.Name, e.Interface, e.Version, obj); err != nil {
+			s.setFatal(fmt.Errorf("绑定 wp_viewporter 失败: %w", err))
+			return
+		}
+		s.viewporter = obj
+	case "zwlr_layer_shell_v1":
+		obj := layer_shell.NewLayerShell(s.ctx)
+		if err := s.registry.Bind(e.Name, e.Interface, e.Version, obj); err != nil {
+			s.setFatal(fmt.Errorf("绑定 zwlr_layer_shell_v1 失败: %w", err))
+			return
+		}
+		s.layerShell = obj
+	case "zwlr_virtual_pointer_manager_v1":
+		obj := virtual_pointer.NewVirtualPointerManager(s.ctx)
+		if err := s.registry.Bind(e.Name, e.Interface, e.Version, obj); err != nil {
+			s.setFatal(fmt.Errorf("绑定 zwlr_virtual_pointer_manager_v1 失败: %w", err))
+			return
+		}
+		s.pointerManager = obj
+	}
+}
+
+// handleSeatCapabilities attaches the keyboard once the seat offers one
+func (s *session) handleSeatCapabilities(e client.SeatCapabilitiesEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	haveKeyboard := e.Capabilities&uint32(client.SeatCapabilityKeyboard) != 0
+	if !haveKeyboard || s.keyboard != nil {
+		return
+	}
+	keyboard, err := s.seat.GetKeyboard()
+	if err != nil {
+		s.setFatal(fmt.Errorf("获取 keyboard 失败: %w", err))
+		return
+	}
+	keyboard.SetKeyHandler(s.handleKey)
+	keyboard.SetKeymapHandler(s.handleKeymap)
+	s.keyboard = keyboard
+}
+
+// checkGlobals reports the globals the compositor did not offer
+func (s *session) checkGlobals() error {
+	missing := []struct {
+		name string
+		ok   bool
+	}{
+		{"wl_compositor", s.compositor != nil},
+		{"wl_shm", s.shm != nil},
+		{"wl_seat", s.seat != nil},
+		{"wp_viewporter", s.viewporter != nil},
+		{"zwlr_layer_shell_v1", s.layerShell != nil},
+		{"zwlr_virtual_pointer_manager_v1", s.pointerManager != nil},
+		{"wl_keyboard", s.keyboard != nil},
+	}
+	var names strings.Builder
+	for _, m := range missing {
+		if !m.ok {
+			names.WriteByte(' ')
+			names.WriteString(m.name)
+		}
+	}
+	if names.Len() > 0 {
+		return fmt.Errorf("compositor 缺少协议:%s", names.String())
+	}
+	return nil
+}
+
+// createOverlay maps a transparent layer surface covering the whole output
+func (s *session) createOverlay() error {
+	surface, err := s.compositor.CreateSurface()
+	if err != nil {
+		return fmt.Errorf("创建 surface 失败: %w", err)
+	}
+	s.surface = surface
+	layerSurface, err := s.layerShell.GetLayerSurface(
+		surface, nil, uint32(layer_shell.LayerShellLayerOverlay), "ptr",
+	)
+	if err != nil {
+		return fmt.Errorf("创建 layer surface 失败: %w", err)
+	}
+	s.layerSurface = layerSurface
+	anchor := layer_shell.LayerSurfaceAnchorTop |
+		layer_shell.LayerSurfaceAnchorBottom |
+		layer_shell.LayerSurfaceAnchorLeft |
+		layer_shell.LayerSurfaceAnchorRight
+	if err := layerSurface.SetAnchor(uint32(anchor)); err != nil {
+		return fmt.Errorf("设置 anchor 失败: %w", err)
+	}
+	if err := layerSurface.SetExclusiveZone(-1); err != nil {
+		return fmt.Errorf("设置 exclusive zone 失败: %w", err)
+	}
+	interactivity := uint32(layer_shell.LayerSurfaceKeyboardInteractivityExclusive)
+	if err := layerSurface.SetKeyboardInteractivity(interactivity); err != nil {
+		return fmt.Errorf("设置 keyboard interactivity 失败: %w", err)
+	}
+	region, err := s.compositor.CreateRegion()
+	if err != nil {
+		return fmt.Errorf("创建 region 失败: %w", err)
+	}
+	if err := surface.SetInputRegion(region); err != nil {
+		return fmt.Errorf("设置 input region 失败: %w", err)
+	}
+	viewport, err := s.viewporter.GetViewport(surface)
+	if err != nil {
+		return fmt.Errorf("创建 viewport 失败: %w", err)
+	}
+	s.viewport = viewport
+	layerSurface.SetConfigureHandler(s.handleConfigure)
+	layerSurface.SetClosedHandler(s.handleClosed)
+	if err := surface.Commit(); err != nil {
+		return fmt.Errorf("提交 surface 失败: %w", err)
+	}
+	for !s.configured && s.fatal == nil {
+		if err := s.ctx.Dispatch(); err != nil {
+			return fmt.Errorf("接收事件失败: %w", err)
+		}
+	}
+	if s.fatal != nil {
+		return s.fatal
+	}
+	return nil
+}
+
+// handleConfigure stores the output size and refreshes the capsule
+func (s *session) handleConfigure(e layer_shell.LayerSurfaceConfigureEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.layerSurface.AckConfigure(e.Serial); err != nil {
+		s.setFatal(fmt.Errorf("确认 configure 失败: %w", err))
+		return
+	}
+	resized := s.configured && (s.width != e.Width || s.height != e.Height)
+	s.width = e.Width
+	s.height = e.Height
+	s.configured = true
+	if resized && s.attached {
+		if err := s.attachHUD(); err != nil {
+			s.setFatal(err)
+		}
+	}
+}
+
+// handleClosed stops the session when the compositor closes the surface
+func (s *session) handleClosed(layer_shell.LayerSurfaceClosedEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done = true
+}
+
+// attachHUD renders the capsule into a fullscreen buffer and maps it
+func (s *session) attachHUD() error {
+	pw := int(s.width) * hudScale
+	ph := int(s.height) * hudScale
+	img := image.NewNRGBA(image.Rect(0, 0, pw, ph))
+	ox := max((pw-hudWidth*hudScale)/2, 0) / hudScale
+	drawHUD(img, ox, hudMarginY)
+	buffer, mem, err := s.argbBuffer(pw, ph)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < pw*ph; i++ {
+		mem[4*i+0] = img.Pix[4*i+2]
+		mem[4*i+1] = img.Pix[4*i+1]
+		mem[4*i+2] = img.Pix[4*i+0]
+		mem[4*i+3] = img.Pix[4*i+3]
+	}
+	s.hudBuffer = buffer
+	s.hudMem = mem
+	return s.placeHUD()
+}
+
+// placeHUD maps the fullscreen buffer stretched to the output size
+func (s *session) placeHUD() error {
+	if err := s.surface.Attach(s.hudBuffer, 0, 0); err != nil {
+		return fmt.Errorf("附加 buffer 失败: %w", err)
+	}
+	if err := s.viewport.SetSource(0, 0, float64(s.width*hudScale), float64(s.height*hudScale)); err != nil {
+		return fmt.Errorf("设置 viewport 源尺寸失败: %w", err)
+	}
+	if err := s.viewport.SetDestination(int32(s.width), int32(s.height)); err != nil {
+		return fmt.Errorf("设置 viewport 目标尺寸失败: %w", err)
+	}
+	if err := s.surface.Damage(0, 0, int32(s.width), int32(s.height)); err != nil {
+		return fmt.Errorf("标记 damage 失败: %w", err)
+	}
+	if err := s.surface.Commit(); err != nil {
+		return fmt.Errorf("提交 surface 失败: %w", err)
+	}
+	s.attached = true
+	return nil
+}
+
+// argbBuffer creates a shm buffer and returns it with its writable mapping
+func (s *session) argbBuffer(width int, height int) (*client.Buffer, []byte, error) {
+	size := int64(width * height * 4)
+	fd, err := unix.MemfdCreate("ptr-shm", unix.MFD_CLOEXEC)
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建 memfd 失败: %w", err)
+	}
+	if err := unix.Ftruncate(fd, size); err != nil {
+		unix.Close(fd)
+		return nil, nil, fmt.Errorf("调整 memfd 大小失败: %w", err)
+	}
+	mem, err := unix.Mmap(fd, 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		unix.Close(fd)
+		return nil, nil, fmt.Errorf("映射 memfd 失败: %w", err)
+	}
+	pool, err := s.shm.CreatePool(fd, int32(size))
+	unix.Close(fd)
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建 shm pool 失败: %w", err)
+	}
+	buffer, err := pool.CreateBuffer(0, int32(width), int32(height), int32(width*4), uint32(client.ShmFormatArgb8888))
+	if err != nil {
+		return nil, nil, fmt.Errorf("创建 buffer 失败: %w", err)
+	}
+	return buffer, mem, nil
+}
+
+// createPointer creates the virtual pointer that moves and clicks the cursor
+func (s *session) createPointer() error {
+	pointer, err := s.pointerManager.CreateVirtualPointer(s.seat)
+	if err != nil {
+		return fmt.Errorf("创建 virtual pointer 失败: %w", err)
+	}
+	s.pointer = pointer
+	return nil
+}
+
+// accelLoop moves the cursor for every held key at an accelerating speed
+func (s *session) accelLoop() {
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+	last := time.Now()
+	for range ticker.C {
+		s.mu.Lock()
+		if s.done {
+			s.mu.Unlock()
+			return
+		}
+		now := time.Now()
+		prev := last
+		last = now
+		dx := 0.0
+		dy := 0.0
+		for key, since := range s.pressed {
+			a := resolveKey(key, s.cfg)
+			start := since.Add(tickInterval)
+			if start.Before(prev) {
+				start = prev
+			}
+			dt := now.Sub(start).Seconds()
+			if dt <= 0 {
+				continue
+			}
+			v := accelSpeed(a.speed, now.Sub(since))
+			dx += a.dirX * v * dt
+			dy += a.dirY * v * dt
+		}
+		if dx != 0 || dy != 0 {
+			s.move(dx, dy)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// loop dispatches wayland events until the session ends
+func (s *session) loop() error {
+	for {
+		if s.isDone() {
+			return s.fatalErr()
+		}
+		if err := s.ctx.Dispatch(); err != nil {
+			if s.isDone() {
+				return s.fatalErr()
+			}
+			return fmt.Errorf("接收事件失败: %w", err)
+		}
+	}
+}
+
+// isDone reports whether the session should end
+func (s *session) isDone() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.done
+}
+
+// fatalErr returns the first fatal error of the session if there is one
+func (s *session) fatalErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fatal
+}
+
+// handleKey turns a key press into a pointer action
+func (s *session) handleKey(e client.KeyboardKeyEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e.State != uint32(client.KeyboardKeyStatePressed) {
+		delete(s.pressed, e.Key)
+		return
+	}
+	if _, held := s.pressed[e.Key]; held {
+		return
+	}
+	a := resolveKey(e.Key, s.cfg)
+	switch a.kind {
+	case actionMove:
+		s.pressed[e.Key] = time.Now()
+		s.move(a.dirX*a.step, a.dirY*a.step)
+	case actionClick:
+		s.click()
+	case actionQuit:
+		s.done = true
+	}
+}
+
+// handleKeymap releases the keymap file descriptor sent by the compositor
+func (s *session) handleKeymap(e client.KeyboardKeymapEvent) {
+	unix.Close(e.Fd)
+}
+
+// move sends one relative motion step to the virtual pointer
+func (s *session) move(dx float64, dy float64) {
+	s.inject(s.pointer.Motion(s.nowMs(), dx, dy), "motion")
+	s.inject(s.pointer.Frame(), "frame")
+}
+
+// click presses and releases the left button at the current cursor position
+func (s *session) click() {
+	pressed := uint32(client.PointerButtonStatePressed)
+	released := uint32(client.PointerButtonStateReleased)
+	t := s.nowMs()
+	s.inject(s.pointer.Button(t, btnLeft, pressed), "button press")
+	s.inject(s.pointer.Frame(), "frame")
+	s.inject(s.pointer.Button(t, btnLeft, released), "button release")
+	s.inject(s.pointer.Frame(), "frame")
+}
+
+// inject records the first failed virtual pointer request
+func (s *session) inject(err error, what string) {
+	if err != nil {
+		s.setFatal(fmt.Errorf("发送 %s 失败: %w", what, err))
+	}
+}
+
+// nowMs returns milliseconds elapsed since the session started
+func (s *session) nowMs() uint32 {
+	return uint32(time.Since(s.start) / time.Millisecond)
+}
+
+// setFatal records the first fatal error and stops the session
+func (s *session) setFatal(err error) {
+	if s.fatal == nil {
+		s.fatal = err
+	}
+	s.done = true
+	s.ctx.Close()
+}
+
+// handleDisplayError stops the session on a compositor protocol error
+func (s *session) handleDisplayError(e client.DisplayErrorEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setFatal(fmt.Errorf("wayland 协议错误: %v", e))
+}
