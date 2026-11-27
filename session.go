@@ -421,11 +421,15 @@ func (s *session) accelLoop() {
 		dx := 0.0
 		dy := 0.0
 		scrollY := 0.0
-		for _, hk := range s.pressed {
+		for key, hk := range s.pressed {
 			a := hk.act
 			held := now.Sub(hk.since)
 			if held < a.speed.window {
 				continue
+			}
+			rate := a.speed.rate
+			if cur, ok := s.lookup(key, s.shiftL || s.shiftR); ok && cur.kind == a.kind {
+				rate = cur.speed.rate
 			}
 			start := hk.since.Add(a.speed.window)
 			if start.Before(prev) {
@@ -435,7 +439,7 @@ func (s *session) accelLoop() {
 			if dt <= 0 {
 				continue
 			}
-			v := accelSpeed(a.speed.rate, held, halflife, maxMult)
+			v := accelSpeed(rate, held, halflife, maxMult)
 			if a.kind == actionScroll {
 				scrollY += a.dirY * v * dt
 				continue
