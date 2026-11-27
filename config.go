@@ -122,11 +122,16 @@ func writeConfig(path string, cfg fileConfig) error {
 	return nil
 }
 
+// bindingKey identifies a binding by its key code and modifiers
+type bindingKey struct {
+	code uint32
+	mods uint32
+}
+
 // runtime holds the resolved configuration used by one session
 type runtime struct {
-	bindings      map[uint32]binding
-	shiftBindings map[uint32]binding
-	accel         accelSpec
+	bindings map[bindingKey]binding
+	accel    accelSpec
 }
 
 // resolve turns the file configuration into runtime bindings and validates it
@@ -149,12 +154,11 @@ func (c fileConfig) resolve() (runtime, error) {
 		}
 	}
 	rt := runtime{
-		bindings:      map[uint32]binding{},
-		shiftBindings: map[uint32]binding{},
-		accel:         c.Accel,
+		bindings: map[bindingKey]binding{},
+		accel:    c.Accel,
 	}
 	for name, spec := range c.Bindings {
-		code, shift, err := parseKeyName(name)
+		code, mods, err := parseKeyName(name)
 		if err != nil {
 			return runtime{}, err
 		}
@@ -162,28 +166,28 @@ func (c fileConfig) resolve() (runtime, error) {
 		if err != nil {
 			return runtime{}, fmt.Errorf("绑定 %s: %w", name, err)
 		}
-		if shift {
-			rt.shiftBindings[code] = b
-		} else {
-			rt.bindings[code] = b
-		}
+		rt.bindings[bindingKey{code: code, mods: mods}] = b
 	}
 	return rt, nil
 }
 
-// parseKeyName splits a binding name into a key code and its shift modifier
-func parseKeyName(name string) (uint32, bool, error) {
-	shift := false
-	base := name
-	if strings.HasPrefix(base, "shift+") {
-		shift = true
-		base = strings.TrimPrefix(base, "shift+")
+// parseKeyName splits a binding name into a key code and its modifier bits
+func parseKeyName(name string) (uint32, uint32, error) {
+	parts := strings.Split(name, "+")
+	mods := uint32(0)
+	for _, part := range parts[:len(parts)-1] {
+		bit, ok := modifierNames[part]
+		if !ok {
+			return 0, 0, fmt.Errorf("未知修饰键 %q", part)
+		}
+		mods |= bit
 	}
+	base := parts[len(parts)-1]
 	code, ok := keyCodes[base]
 	if !ok {
-		return 0, false, fmt.Errorf("未知按键 %q", base)
+		return 0, 0, fmt.Errorf("未知按键 %q", base)
 	}
-	return code, shift, nil
+	return code, mods, nil
 }
 
 // resolveBinding converts one binding spec to a runtime binding

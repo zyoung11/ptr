@@ -21,6 +21,7 @@ const (
 	keyO          = 24
 	keyP          = 25
 	keyEnter      = 28
+	keyLeftCtrl   = 29
 	keyA          = 30
 	keyS          = 31
 	keyD          = 32
@@ -30,6 +31,7 @@ const (
 	keyJ          = 36
 	keyK          = 37
 	keyL          = 38
+	keyLeftAlt    = 56
 	keyZ          = 44
 	keyX          = 45
 	keyC          = 46
@@ -40,7 +42,39 @@ const (
 	keyLeftShift  = 42
 	keyRightShift = 54
 	keySpace      = 57
+	keyRightCtrl  = 97
+	keyRightAlt   = 100
+	keyLeftMeta   = 125
+	keyRightMeta  = 126
 )
+
+// modifier bits used in binding names
+const (
+	modShift = 1 << iota
+	modCtrl
+	modAlt
+	modSuper
+)
+
+// modifierNames maps modifier names to their bit
+var modifierNames = map[string]uint32{
+	"shift": modShift,
+	"ctrl":  modCtrl,
+	"alt":   modAlt,
+	"super": modSuper,
+}
+
+// modifierKeys maps modifier key codes to their bit
+var modifierKeys = map[uint32]uint32{
+	keyLeftShift:  modShift,
+	keyRightShift: modShift,
+	keyLeftCtrl:   modCtrl,
+	keyRightCtrl:  modCtrl,
+	keyLeftAlt:    modAlt,
+	keyRightAlt:   modAlt,
+	keyLeftMeta:   modSuper,
+	keyRightMeta:  modSuper,
+}
 
 // keyCodes maps key names to evdev key codes
 var keyCodes = map[string]uint32{

@@ -52,8 +52,7 @@ type session struct {
 	height     uint32
 	pressed    map[uint32]heldKey
 	buttonKeys map[uint32]uint32
-	shiftL     bool
-	shiftR     bool
+	modDown    map[uint32]bool
 	configured bool
 	attached   bool
 	done       bool
@@ -93,6 +92,7 @@ func newSession(rt runtime) (*session, error) {
 		ctx:        display.Context(),
 		pressed:    map[uint32]heldKey{},
 		buttonKeys: map[uint32]uint32{},
+		modDown:    map[uint32]bool{},
 	}
 	display.SetErrorHandler(s.handleDisplayError)
 	registry, err := display.GetRegistry()
@@ -392,14 +392,21 @@ func (s *session) createPointer() error {
 	return nil
 }
 
-// lookup returns the binding for a key and shift state if there is one
-func (s *session) lookup(key uint32, shift bool) (binding, bool) {
-	if shift {
-		b, ok := s.rt.shiftBindings[key]
-		return b, ok
-	}
-	b, ok := s.rt.bindings[key]
+// lookup returns the binding for a key and modifier state if there is one
+func (s *session) lookup(key uint32, mods uint32) (binding, bool) {
+	b, ok := s.rt.bindings[bindingKey{code: key, mods: mods}]
 	return b, ok
+}
+
+// currentMods returns the modifier bits of all held modifier keys
+func (s *session) currentMods() uint32 {
+	mods := uint32(0)
+	for code, down := range s.modDown {
+		if down {
+			mods |= modifierKeys[code]
+		}
+	}
+	return mods
 }
 
 // accelLoop moves the cursor for every held key at an accelerating speed
@@ -428,7 +435,7 @@ func (s *session) accelLoop() {
 				continue
 			}
 			rate := a.speed.rate
-			if cur, ok := s.lookup(key, s.shiftL || s.shiftR); ok && cur.kind == a.kind {
+			if cur, ok := s.lookup(key, s.currentMods()); ok && cur.kind == a.kind {
 				rate = cur.speed.rate
 			}
 			start := hk.since.Add(a.speed.window)
@@ -496,15 +503,11 @@ func (s *session) handleKey(e client.KeyboardKeyEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	down := e.State == uint32(client.KeyboardKeyStatePressed)
-	switch e.Key {
-	case keyLeftShift:
-		s.shiftL = down
-		return
-	case keyRightShift:
-		s.shiftR = down
+	if _, isModifier := modifierKeys[e.Key]; isModifier {
+		s.modDown[e.Key] = down
 		return
 	}
-	shift := s.shiftL || s.shiftR
+	mods := s.currentMods()
 	if !down {
 		delete(s.pressed, e.Key)
 		if button, held := s.buttonKeys[e.Key]; held {
@@ -519,7 +522,7 @@ func (s *session) handleKey(e client.KeyboardKeyEvent) {
 	if _, held := s.buttonKeys[e.Key]; held {
 		return
 	}
-	a, ok := s.lookup(e.Key, shift)
+	a, ok := s.lookup(e.Key, mods)
 	if !ok {
 		return
 	}

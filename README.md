@@ -79,7 +79,7 @@ On first start `ptr` writes the defaults to `~/.config/ptr/config.json`. An inva
 }
 ```
 
-A binding key is a key name, optionally prefixed with `shift+`.
+A binding key is a key name with optional `shift+`, `ctrl+`, `alt+` and `super+` prefixes, for example `x` or `shift+ctrl+j`.
 
 - The `move` and `scroll` actions take `dx`, `dy` and a `speed` group
 - The `button` action takes `left`, `right` or `middle`
