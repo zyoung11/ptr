@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"image"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -46,10 +47,16 @@ type session struct {
 	hudBuffer    *client.Buffer
 	hudMem       []byte
 	pointer      *virtual_pointer.VirtualPointer
+	obsPointer   *client.Pointer
 	keyboard     *client.Keyboard
+	output       *client.Output
+	outputs      []*client.Output
 
 	width      uint32
 	height     uint32
+	posX       float64
+	posY       float64
+	posReady   bool
 	pressed    map[uint32]heldKey
 	buttonKeys map[uint32]uint32
 	modDown    map[uint32]bool
@@ -71,7 +78,13 @@ func run(rt runtime) error {
 	if err := s.attachHUD(); err != nil {
 		return err
 	}
+	if err := s.waitPosition(); err != nil {
+		return err
+	}
 	if err := s.createPointer(); err != nil {
+		return err
+	}
+	if err := s.clearInputRegion(); err != nil {
 		return err
 	}
 	go s.accelLoop()
@@ -149,6 +162,13 @@ func (s *session) handleRegistryGlobal(e client.RegistryGlobalEvent) {
 			return
 		}
 		s.shm = obj
+	case "wl_output":
+		obj := client.NewOutput(s.ctx)
+		if err := s.registry.Bind(e.Name, e.Interface, e.Version, obj); err != nil {
+			s.setFatal(fmt.Errorf("绑定 wl_output 失败: %w", err))
+			return
+		}
+		s.outputs = append(s.outputs, obj)
 	case "wl_seat":
 		if s.seat != nil {
 			return
@@ -257,12 +277,9 @@ func (s *session) createOverlay() error {
 	if err := layerSurface.SetKeyboardInteractivity(interactivity); err != nil {
 		return fmt.Errorf("设置 keyboard interactivity 失败: %w", err)
 	}
-	region, err := s.compositor.CreateRegion()
-	if err != nil {
-		return fmt.Errorf("创建 region 失败: %w", err)
-	}
-	if err := surface.SetInputRegion(region); err != nil {
-		return fmt.Errorf("设置 input region 失败: %w", err)
+	surface.SetEnterHandler(s.handleSurfaceEnter)
+	if err := s.attachObserverPointer(); err != nil {
+		return err
 	}
 	viewport, err := s.viewporter.GetViewport(surface)
 	if err != nil {
@@ -296,6 +313,8 @@ func (s *session) handleConfigure(e layer_shell.LayerSurfaceConfigureEvent) {
 	resized := s.configured && (s.width != e.Width || s.height != e.Height)
 	s.width = e.Width
 	s.height = e.Height
+	s.posX = clampCoord(s.posX, float64(s.width))
+	s.posY = clampCoord(s.posY, float64(s.height))
 	s.configured = true
 	if resized && s.attached {
 		if err := s.attachHUD(); err != nil {
@@ -382,13 +401,80 @@ func (s *session) argbBuffer(width int, height int) (*client.Buffer, []byte, err
 	return buffer, mem, nil
 }
 
-// createPointer creates the virtual pointer that moves and clicks the cursor
+// createPointer creates the virtual pointer locked to the overlay output
 func (s *session) createPointer() error {
-	pointer, err := s.pointerManager.CreateVirtualPointer(s.seat)
+	pointer, err := s.pointerManager.CreateVirtualPointerWithOutput(s.seat, s.output)
 	if err != nil {
 		return fmt.Errorf("创建 virtual pointer 失败: %w", err)
 	}
 	s.pointer = pointer
+	return nil
+}
+
+// attachObserverPointer starts watching the pointer for the initial position
+func (s *session) attachObserverPointer() error {
+	pointer, err := s.seat.GetPointer()
+	if err != nil {
+		return fmt.Errorf("获取 pointer 失败: %w", err)
+	}
+	pointer.SetEnterHandler(s.handlePointerEnter)
+	s.obsPointer = pointer
+	return nil
+}
+
+// handleSurfaceEnter records the output the overlay is shown on
+func (s *session) handleSurfaceEnter(e client.SurfaceEnterEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.output = e.Output
+}
+
+// handlePointerEnter records the cursor position over the overlay
+func (s *session) handlePointerEnter(e client.PointerEnterEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.posX = e.SurfaceX
+	s.posY = e.SurfaceY
+	s.posReady = true
+}
+
+// waitPosition waits for the output and the initial cursor position
+func (s *session) waitPosition() error {
+	timeout := time.AfterFunc(500*time.Millisecond, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.posReady {
+			s.posX = float64(s.width) / 2
+			s.posY = float64(s.height) / 2
+			s.posReady = true
+		}
+	})
+	defer timeout.Stop()
+	for {
+		s.mu.Lock()
+		ready := s.posReady && s.output != nil
+		s.mu.Unlock()
+		if ready {
+			return nil
+		}
+		if err := s.ctx.Dispatch(); err != nil {
+			return fmt.Errorf("接收事件失败: %w", err)
+		}
+	}
+}
+
+// clearInputRegion makes the overlay transparent to pointer input
+func (s *session) clearInputRegion() error {
+	region, err := s.compositor.CreateRegion()
+	if err != nil {
+		return fmt.Errorf("创建 region 失败: %w", err)
+	}
+	if err := s.surface.SetInputRegion(region); err != nil {
+		return fmt.Errorf("设置 input region 失败: %w", err)
+	}
+	if err := s.surface.Commit(); err != nil {
+		return fmt.Errorf("提交 surface 失败: %w", err)
+	}
 	return nil
 }
 
@@ -502,6 +588,9 @@ func (s *session) fatalErr() error {
 func (s *session) handleKey(e client.KeyboardKeyEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.pointer == nil {
+		return
+	}
 	down := e.State == uint32(client.KeyboardKeyStatePressed)
 	if _, isModifier := modifierKeys[e.Key]; isModifier {
 		s.modDown[e.Key] = down
@@ -528,6 +617,9 @@ func (s *session) handleKey(e client.KeyboardKeyEvent) {
 	}
 	switch a.kind {
 	case actionMove:
+		if !s.posReady {
+			return
+		}
 		s.pressed[e.Key] = heldKey{since: time.Now(), act: a}
 		if a.speed.tap != 0 {
 			s.move(a.dirX*a.speed.tap, a.dirY*a.speed.tap)
@@ -551,10 +643,19 @@ func (s *session) handleKeymap(e client.KeyboardKeymapEvent) {
 	unix.Close(e.Fd)
 }
 
-// move sends one relative motion step to the virtual pointer
+// move moves the cursor by a delta and clamps it to the output
 func (s *session) move(dx float64, dy float64) {
-	s.inject(s.pointer.Motion(s.nowMs(), dx, dy), "motion")
+	s.posX = clampCoord(s.posX+dx, float64(s.width))
+	s.posY = clampCoord(s.posY+dy, float64(s.height))
+	x := uint32(math.Round(s.posX))
+	y := uint32(math.Round(s.posY))
+	s.inject(s.pointer.MotionAbsolute(s.nowMs(), x, y, s.width, s.height), "motion")
 	s.inject(s.pointer.Frame(), "frame")
+}
+
+// clampCoord keeps a coordinate inside the output range
+func clampCoord(v float64, extent float64) float64 {
+	return max(0, min(v, extent-1))
 }
 
 // scroll sends one vertical scroll step to the virtual pointer
