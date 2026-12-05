@@ -173,11 +173,10 @@ type binding struct {
 	speed  speedGroup
 }
 
-// accelSpeed scales the base speed exponentially with hold duration
+// accelSpeed scales the base speed toward the speed cap with a soft cap so
+// the speed covers half of the remaining gap to the cap every halflife
 func accelSpeed(base float64, held time.Duration, halflife time.Duration, maxMult float64) float64 {
-	v := base * math.Exp2(held.Seconds()/halflife.Seconds())
-	if v > base*maxMult {
-		return base * maxMult
-	}
-	return v
+	limit := base * maxMult
+	gap := 1 - math.Exp2(-held.Seconds()/halflife.Seconds())
+	return base + (limit-base)*gap
 }
