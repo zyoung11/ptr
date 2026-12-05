@@ -8,12 +8,13 @@ Keyboard pointer control for Wayland, written in Go. It grabs the keyboard with 
 - Injects input with `wlr-virtual-pointer` using relative motion, button and axis events
 - Routes every key press through the binding table in the config file
 - Separates a tap from a hold per speed group with a configurable window
-- Scales the speed exponentially while a key is held, doubling every `halflife_ms`
+- Scales the speed toward the cap while a key is held, closing half of the remaining gap every `halflife_ms`
+- Moves a longer step on a second tap within 200 ms, at three quarters of the plain to shifted tap distance
 - Enforces a single instance with `flock` on `$XDG_RUNTIME_DIR/ptr.lock`
 
 ## Features
 
-- Slow and fast movement, tap to nudge and hold to accelerate
+- Slow and fast movement, tap to nudge, double tap to cover a longer step and hold to accelerate
 - Left, right and middle click
 - Drag with a held button key and movement keys
 - Scrolling on the same acceleration curve
