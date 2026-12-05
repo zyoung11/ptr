@@ -19,6 +19,10 @@ import (
 // tickInterval is the interval of the held-key movement loop
 const tickInterval = 15 * time.Millisecond
 
+// doubleTapWindow is the maximum gap between two presses of the same move
+// key that counts as a double tap
+const doubleTapWindow = 200 * time.Millisecond
+
 // heldKey records one pressed movement key and its locked binding
 type heldKey struct {
 	since time.Time
@@ -60,6 +64,7 @@ type session struct {
 	pressed    map[uint32]heldKey
 	buttonKeys map[uint32]uint32
 	modDown    map[uint32]bool
+	doubleTaps map[uint32]time.Time
 	configured bool
 	attached   bool
 	done       bool
@@ -106,6 +111,7 @@ func newSession(rt runtime) (*session, error) {
 		pressed:    map[uint32]heldKey{},
 		buttonKeys: map[uint32]uint32{},
 		modDown:    map[uint32]bool{},
+		doubleTaps: map[uint32]time.Time{},
 	}
 	display.SetErrorHandler(s.handleDisplayError)
 	registry, err := display.GetRegistry()
@@ -620,9 +626,17 @@ func (s *session) handleKey(e client.KeyboardKeyEvent) {
 		if !s.posReady {
 			return
 		}
-		s.pressed[e.Key] = heldKey{since: time.Now(), act: a}
-		if a.speed.tap != 0 {
-			s.move(a.dirX*a.speed.tap, a.dirY*a.speed.tap)
+		now := time.Now()
+		s.pressed[e.Key] = heldKey{since: now, act: a}
+		step := a.speed.tap
+		if mods&modShift == 0 {
+			if prev, ok := s.doubleTaps[e.Key]; ok && now.Sub(prev) <= doubleTapWindow {
+				step = s.doubleTapStep(e.Key, mods, a)
+			}
+		}
+		s.doubleTaps[e.Key] = now
+		if step != 0 {
+			s.move(a.dirX*step, a.dirY*step)
 		}
 	case actionScroll:
 		s.pressed[e.Key] = heldKey{since: time.Now(), act: a}
@@ -636,6 +650,17 @@ func (s *session) handleKey(e client.KeyboardKeyEvent) {
 		s.releaseAllButtons()
 		s.done = true
 	}
+}
+
+// doubleTapStep returns the step of a second press inside the double tap
+// window at three quarters of the distance between the plain tap and the
+// shifted tap or the plain tap when the key has no shifted move variant
+func (s *session) doubleTapStep(key uint32, mods uint32, a binding) float64 {
+	variant, ok := s.lookup(key, mods^modShift)
+	if !ok || variant.kind != actionMove {
+		return a.speed.tap
+	}
+	return a.speed.tap + (variant.speed.tap-a.speed.tap)*0.75
 }
 
 // handleKeymap releases the keymap file descriptor sent by the compositor
